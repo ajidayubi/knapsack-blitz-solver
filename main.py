@@ -268,7 +268,7 @@ def solve_case(ws, vs, capacity):
     if not (
         (n <= 14 and capacity <= 200)
         or (n > 100 and total_value <= 8 * n)
-        or (capacity > 1500 and n <= 200 and total_value < 200 * capacity)
+        or (1500 < capacity <= 20000 and n <= 200 and total_value < 200 * capacity)
     ):
         estimate = n * (0.5 + swar_bits / 4000)
         node_cap = int(2 * estimate)
