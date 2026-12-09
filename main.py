@@ -1,200 +1,313 @@
 import os
-from _bisect import bisect_right, bisect_left
+from _bisect import bisect_left, bisect_right
 from itertools import accumulate
 
-def swar_cap(core, cap, vtot):
-    L = vtot.bit_length() + 1
-    full = (1 << ((cap + 1) * L)) - 1
-    R = full // ((1 << L) - 1)
-    H = (R << (L - 1)) & full
+
+def packed_capacity_dp(core, cap, total_value):
+    # One big integer holds cap+1 lanes; lane c stores the best value
+    # reachable with total weight exactly c (0 when unreachable is fine,
+    # since values are non-negative and only the max lane matters at cap
+    # after monotone fill below). Lane width leaves a sign bit on top so
+    # a parallel compare-and-select can update every lane at once.
+    width = total_value.bit_length() + 1
+    full = (1 << ((cap + 1) * width)) - 1
+    ones = full // ((1 << width) - 1)
+    sign = (ones << (width - 1)) & full
     dp = 0
-    for w, v in core:
-        cand = ((dp + v * R) << (w * L)) & full
-        t = (cand | H) - dp
-        m = t & H
-        m -= m >> (L - 1)
-        dp += t & m
-    return dp >> (cap * L)
+    for weight, value in core:
+        shifted = ((dp + value * ones) << (weight * width)) & full
+        diff = (shifted | sign) - dp
+        take = diff & sign
+        take -= take >> (width - 1)
+        dp += diff & take
+    # Every lane starts at 0, so a subset of weight s also lands in
+    # every lane above s: lane c ends as the best value with total
+    # weight at most c, and the top lane is the answer.
+    return dp >> (cap * width)
 
-def swar_val(core, cap, vtot):
-    # lane per value: max remaining capacity + 1, 0 = unreachable
-    L = (cap + 1).bit_length() + 1
-    Hv = 1 << (L - 1)
-    full = (1 << ((vtot + 1) * L)) - 1
-    R = full // ((1 << L) - 1)
-    H = (R << (L - 1)) & full
+
+def packed_value_dp(core, cap, total_value):
+    # Lane v stores (remaining capacity + 1) for the lightest way to
+    # reach value v, or 0 when v is unreachable. Same sign-bit parallel
+    # max-select as the capacity version.
+    width = (cap + 1).bit_length() + 1
+    full = (1 << ((total_value + 1) * width)) - 1
+    ones = full // ((1 << width) - 1)
+    sign = (ones << (width - 1)) & full
+    top_bit = 1 << (width - 1)
     dp = cap + 1
-    for w, v in core:
-        t = ((dp << (v * L)) + (Hv - w) * R) & full
-        m = t & H
-        m -= m >> (L - 1)
-        cand = t & m
-        t2 = (cand | H) - dp
-        m2 = t2 & H
-        m2 -= m2 >> (L - 1)
-        dp += t2 & m2
-    return (dp.bit_length() - 1) // L if dp else 0
+    for weight, value in core:
+        cand = ((dp << (value * width)) + (top_bit - weight) * ones) & full
+        live = cand & sign
+        live -= live >> (width - 1)
+        cand &= live
+        diff = (cand | sign) - dp
+        take = diff & sign
+        take -= take >> (width - 1)
+        dp += diff & take
+    return (dp.bit_length() - 1) // width if dp else 0
 
-def bnb(core, cap, lower, node_cap):
-    ws = [w for w, v in core]; vs = [v for w, v in core]
-    n = len(ws)
-    pw = [0, *accumulate(ws)]; pv = [0, *accumulate(vs)]
+
+def branch_and_bound(core, cap, lower, node_cap):
+    # Items arrive density-sorted. The fractional-knapsack bound over
+    # the remaining suffix comes from prefix sums plus one bisect.
+    weights = [w for w, _ in core]
+    values = [v for _, v in core]
+    count = len(weights)
+    pref_w = [0, *accumulate(weights)]
+    pref_v = [0, *accumulate(values)]
     best = lower
-    r = cap; val = 0
+    room = cap
+    greedy = 0
     for w, v in core:
-        if w <= r:
-            r -= w; val += v
-    if val > best: best = val
-    nodes = [0]
-    br = bisect_right
-    def dfs(i, rem, cur):
-        nonlocal best
-        nodes[0] += 1
-        if nodes[0] > node_cap:
-            return False
-        j = br(pw, pw[i] + rem, i, n + 1) - 1
-        bound = cur + pv[j] - pv[i]
-        if j >= n:
-            if bound > best: best = bound
-            return True
-        bound += vs[j] * (rem - (pw[j] - pw[i])) // ws[j]
+        if w <= room:
+            room -= w
+            greedy += v
+    if greedy > best:
+        best = greedy
+    stack = [(0, cap, 0)]
+    nodes = 0
+    while stack:
+        i, rem, cur = stack.pop()
+        nodes += 1
+        if nodes > node_cap:
+            return None
+        j = bisect_right(pref_w, pref_w[i] + rem, i, count + 1) - 1
+        bound = cur + pref_v[j] - pref_v[i]
+        if j >= count:
+            if bound > best:
+                best = bound
+            continue
+        bound += values[j] * (rem - (pref_w[j] - pref_w[i])) // weights[j]
         if bound <= best:
-            return True
-        w = ws[i]
-        if w <= rem:
-            if not dfs(i + 1, rem - w, cur + vs[i]):
-                return False
-        return dfs(i + 1, rem, cur)
-    if dfs(0, cap, 0):
-        return best
-    return None
+            continue
+        # Exclude branch pushed first so the include branch runs first.
+        stack.append((i + 1, rem, cur))
+        if weights[i] <= rem:
+            stack.append((i + 1, rem - weights[i], cur + values[i]))
+    return best
 
-def mitm(core, cap):
-    h = len(core) // 2
-    def enum(items):
-        ws = [0]; vs = [0]
+
+def meet_in_middle(core, cap):
+    half = len(core) // 2
+
+    def enumerate_subsets(items):
+        ws = [0]
+        vs = [0]
         for w, v in items:
             ws += [x + w for x in ws]
             vs += [x + v for x in vs]
         return ws, vs
-    bw, bv = enum(core[h:])
-    pw = []; pv = []; best = -1
+
+    bw, bv = enumerate_subsets(core[half:])
+    pareto_w = []
+    pareto_v = []
+    best_so_far = -1
     for w, v in sorted(zip(bw, bv)):
-        if w <= cap and v > best:
-            pw.append(w); pv.append(v); best = v
-    aw, av = enum(core[:h])
-    ans = 0; br = bisect_right
+        if w <= cap and v > best_so_far:
+            pareto_w.append(w)
+            pareto_v.append(v)
+            best_so_far = v
+    aw, av = enumerate_subsets(core[:half])
+    answer = 0
     for w, v in zip(aw, av):
         if w <= cap:
-            cand = v + pv[br(pw, cap - w) - 1]
-            if cand > ans: ans = cand
-    return ans
+            cand = v + pareto_v[bisect_right(pareto_w, cap - w) - 1]
+            if cand > answer:
+                answer = cand
+    return answer
 
-def solve(ws, vs, W):
-    if W <= 0 or not ws:
+
+def solve_case(weights, values, capacity):
+    if capacity <= 0 or not weights:
         return 0
-    base = 0
-    if 0 in ws:
-        base = sum(v for w, v in zip(ws, vs) if w == 0 and v > 0)
-    if min(ws) > 0 and min(vs) > 0:
-        if sum(ws) <= W:
-            return base + sum(vs)
-        if ws == vs:
-            bits = 1; mask = (1 << (W + 1)) - 1
-            for w in ws:
-                bits = (bits | (bits << w)) & mask
-            return base + bits.bit_length() - 1
-    dec = sorted((-v / w, w, v) for w, v in zip(ws, vs) if 0 < w <= W and v > 0)
-    if not dec:
-        return base
-    sw = [w for _, w, v in dec]; sv = [v for _, w, v in dec]
-    pw = [0, *accumulate(sw)]; pv = [0, *accumulate(sv)]
+    usable = [(w, v) for w, v in zip(weights, values) if 0 < w <= capacity and v > 0]
+    if not usable:
+        return 0
+    if sum(w for w, _ in usable) <= capacity:
+        return sum(v for _, v in usable)
+    if all(w == v for w, v in usable):
+        bits = 1
+        mask = (1 << (capacity + 1)) - 1
+        for w, _ in usable:
+            bits = (bits | (bits << w)) & mask
+        return bits.bit_length() - 1
+    # Density order drives the LP bound and the core reduction.
+    order = sorted((-v / w, w, v) for w, v in usable)
+    sw = [w for _, w, _ in order]
+    sv = [v for _, _, v in order]
+    pref_w = [0, *accumulate(sw)]
+    pref_v = [0, *accumulate(sv)]
     n = len(sw)
-    b = bisect_right(pw, W) - 1
-    if b >= n:
-        return base + pv[n]
-    rem = W - pw[b]; wb = sw[b]; vb = sv[b]
-    inc = pv[b]; r = rem
-    for i in range(b, n):
-        if sw[i] <= r:
-            r -= sw[i]; inc += sv[i]
-    # try swapping in the break item, dropping lowest-density prefix items
-    if vb > inc - pv[b]:
-        need = wb - rem; drop_w = 0; drop_v = 0; i = b - 1
+    break_idx = bisect_right(pref_w, capacity) - 1
+    if break_idx >= n:
+        return pref_v[n]
+    rem = capacity - pref_w[break_idx]
+    break_w = sw[break_idx]
+    break_v = sv[break_idx]
+    # Incumbent: take the whole prefix, then greedily fill the gap.
+    incumbent = pref_v[break_idx]
+    room = rem
+    for i in range(break_idx, n):
+        if sw[i] <= room:
+            room -= sw[i]
+            incumbent += sv[i]
+    # Incumbent variant: force the break item in, dropping the
+    # lowest-density prefix items until it fits, then refill.
+    if break_v > incumbent - pref_v[break_idx]:
+        need = break_w - rem
+        drop_w = 0
+        drop_v = 0
+        i = break_idx - 1
         while i >= 0 and drop_w < need:
-            drop_w += sw[i]; drop_v += sv[i]; i -= 1
+            drop_w += sw[i]
+            drop_v += sv[i]
+            i -= 1
         if drop_w >= need:
-            cand = pv[b] - drop_v + vb; r = rem + drop_w - wb
-            for k in range(b + 1, n):
-                if sw[k] <= r:
-                    r -= sw[k]; cand += sv[k]
-            if cand > inc: inc = cand
-    if max(sv) > inc:
-        inc = max(sv)
-    gap = pv[b] + vb * rem // wb - inc
-    if gap <= 0:
-        return base + inc
-    gnum = (pv[b] - inc) * wb + vb * rem
-    lam = vb / wb
-    delta = (gnum / wb) / min(sw) * 1.000000001 + 1e-12
-    nd = [d for d, w, v in dec]
-    lo = bisect_left(nd, -(lam + delta))
-    hi = bisect_right(nd, -(lam - delta))
-    fixed_w = pw[lo]; fixed_v = pv[lo]
-    core = []; core_w = 0; core_v = 0
+            cand = pref_v[break_idx] - drop_v + break_v
+            room = rem + drop_w - break_w
+            for k in range(break_idx + 1, n):
+                if sw[k] <= room:
+                    room -= sw[k]
+                    cand += sv[k]
+            if cand > incumbent:
+                incumbent = cand
+    if max(sv) > incumbent:
+        incumbent = max(sv)
+    # Exact integer LP gap: gap_num / break_w is the fractional bound
+    # minus the incumbent. Zero gap proves the incumbent optimal.
+    gap_num = (pref_v[break_idx] - incumbent) * break_w + break_v * rem
+    if gap_num <= 0:
+        return incumbent
+    # Reduced-cost fixing at the break density: an item whose
+    # |value*break_w - break_v*weight| exceeds gap_num is on the same
+    # side (in for prefix items, out for suffix items) in every optimal
+    # solution, so only the remaining core needs exact solving. The
+    # density window below is a float pre-filter; the integer test
+    # inside makes the final call.
+    lam = break_v / break_w
+    delta = (gap_num / break_w) / min(sw) * 1.000000001 + 1e-12
+    neg_densities = [d for d, _, _ in order]
+    lo = bisect_left(neg_densities, -(lam + delta))
+    hi = bisect_right(neg_densities, -(lam - delta))
+    fixed_w = pref_w[lo]
+    fixed_v = pref_v[lo]
+    core = []
+    core_w = 0
+    core_v = 0
     for i in range(lo, hi):
-        w = sw[i]; v = sv[i]
-        if abs(v * wb - vb * w) > gnum:
-            if i < b:
-                fixed_w += w; fixed_v += v
+        w = sw[i]
+        v = sv[i]
+        if abs(v * break_w - break_v * w) > gap_num:
+            if i < break_idx:
+                fixed_w += w
+                fixed_v += v
             continue
-        if w <= W - fixed_w:
-            core.append((w, v)); core_w += w; core_v += v
-    cap = W - fixed_w
-    if cap > core_w: cap = core_w
+        if w <= capacity - fixed_w:
+            core.append((w, v))
+            core_w += w
+            core_v += v
     if not core:
-        return base + inc
-    lower = inc - fixed_v
-    if lower < 0: lower = 0
+        return incumbent
+    cap = capacity - fixed_w
+    if cap > core_w:
+        cap = core_w
+    lower = incumbent - fixed_v
+    if lower < 0:
+        lower = 0
     cost_cap = len(core) * (cap + 1) * (core_v.bit_length() + 1)
     cost_val = len(core) * (core_v + 1) * ((cap + 1).bit_length() + 1)
     cost = cost_cap if cost_cap < cost_val else cost_val
-    def run_swar():
+
+    def run_packed():
         if cost_cap <= cost_val:
-            return swar_cap(core, cap, core_v)
-        return swar_val(core, cap, core_v)
+            return packed_capacity_dp(core, cap, core_v)
+        return packed_value_dp(core, cap, core_v)
+
+    gap = gap_num // break_w
     if cost <= 12000000 or (cost <= 30000000 and gap > 20) or (len(core) > 0.8 * n and cost <= 200000000):
-        core_opt = run_swar()
+        core_opt = run_packed()
     else:
-        core_opt = bnb(core, cap, lower, 3500)
+        core_opt = branch_and_bound(core, cap, lower, 3500)
         if core_opt is None:
             if len(core) <= 38:
-                core_opt = mitm(core, cap)
+                core_opt = meet_in_middle(core, cap)
             elif cost <= 300000000:
-                core_opt = run_swar()
+                core_opt = run_packed()
             else:
-                core_opt = bnb(core, cap, lower, 1 << 62)
-    ans = fixed_v + core_opt
-    return base + (inc if inc > ans else ans)
+                core_opt = branch_and_bound(core, cap, lower, 1 << 62)
+    total = fixed_v + core_opt
+    return incumbent if incumbent > total else total
 
-def main():
-    chunks = []; read = os.read
+
+def answers_for(data):
+    numbers = list(map(int, data.split()))
+    if not numbers:
+        return b""
+    t = numbers[0]
+    i = 1
+    out = []
+    for _ in range(t):
+        if i + 1 >= len(numbers):
+            break
+        n = numbers[i]
+        capacity = numbers[i + 1]
+        i += 2
+        weights = numbers[i:i + 2 * n:2]
+        values = numbers[i + 1:i + 2 * n:2]
+        i += 2 * n
+        out.append(str(solve_case(weights, values, capacity)))
+    return ("\n".join(out) + "\n").encode()
+
+
+def read_all(fd):
+    chunks = []
     while True:
-        chunk = read(0, 65536)
+        chunk = os.read(fd, 65536)
         if not chunk:
             break
         chunks.append(chunk)
-    data = list(map(int, b"".join(chunks).split()))
-    if not data:
+    return b"".join(chunks)
+
+
+def write_all(fd, payload):
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def main():
+    # The grader mounts one batch file per test at /input/<id>.in and
+    # reads /output/<id>.out; stdin is closed and stdout is ignored.
+    try:
+        names = os.listdir("/input")
+    except OSError:
+        names = []
+    inputs = [name for name in names if name.endswith(".in")]
+    if inputs:
+        for name in inputs:
+            fd = os.open("/input/" + name, os.O_RDONLY)
+            try:
+                payload = answers_for(read_all(fd))
+            finally:
+                os.close(fd)
+            out_path = "/output/" + name[:-3] + ".out"
+            try:
+                out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            except OSError:
+                os.makedirs("/output", exist_ok=True)
+                out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                write_all(out_fd, payload)
+            finally:
+                os.close(out_fd)
         return
-    t = data[0]; i = 1; out = []
-    for _ in range(t):
-        if i + 1 >= len(data):
-            break
-        n = data[i]; W = data[i + 1]; i += 2
-        ws = data[i:i + 2 * n:2]; vs = data[i + 1:i + 2 * n:2]; i += 2 * n
-        out.append(str(solve(ws, vs, W)))
-    os.write(1, ("\n".join(out) + "\n").encode())
+    # Local fallback: batch on stdin, answers on stdout.
+    payload = answers_for(read_all(0))
+    if payload:
+        write_all(1, payload)
+
 
 main()
 os._exit(0)
