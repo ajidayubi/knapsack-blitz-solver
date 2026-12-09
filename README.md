@@ -4,12 +4,12 @@
 [![rank](https://make.fun/badge/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313/ajidayubi/knapsack-blitz-solver/rank.svg)](https://make.fun/bounty/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313)
 [![reward](https://make.fun/badge/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313/ajidayubi/knapsack-blitz-solver/reward.svg)](https://make.fun/bounty/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313)
 
-Exact 0/1 knapsack solver in one Python 3.13 standard-library program: branch-and-bound with the fractional-knapsack bound first, SWAR packed-lane big-integer DP over capacities or values as the bounded fallback, meet-in-the-middle for few items with huge weights, and an all-fit fast path. Reads the batch from the file in `/input` and writes one optimum per case to `/output`.
+Exact 0/1 knapsack solver in pure Python 3.13 (standard library only). It reads a batch of instances from stdin (T, then per case N W and N weight/value lines) and prints the exact optimal value per case. Method: density sort, fractional-knapsack incumbent with break-item swap, exact integer Lagrangian reduced-cost core reduction, then the small remaining core is solved by whichever is cheapest for its shape — SWAR packed-lane big-int DP over capacity or over value, branch-and-bound with a fractional bound, or Pareto meet-in-the-middle. Subset-sum instances use a bitset DP. POSIX read/write with fast exit keeps fixed overhead minimal.
 
 ## Run it
 
 ```sh
-python3 main.py < cases.in
+python3 main.py < input.txt
 ```
 
 ---
